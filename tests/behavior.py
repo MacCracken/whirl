@@ -34,8 +34,11 @@ Exit status: 0 if every check passed, 1 otherwise.
 
 import argparse
 import os
+import resource
 import shutil
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -750,6 +753,342 @@ def check_misc_072(run, rep, new, old):
         rep.check("a failed write to stdout -> exit 9", r.returncode == 9, "rc=%d" % r.returncode)
 
 
+# ---------------------------------------------------------------- 0.8.0
+
+def serve_raw(port, handler, narrow=False):
+    """Answer one connection on `port` with `handler(conn)`, which ends it in any
+    way it likes. `narrow` takes a small window and small segments, as a far-away
+    server would: the client's send then blocks with most of a big body unsent,
+    where over loopback the kernel takes the whole body at once."""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if narrow:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 536)
+    s.bind(("127.0.0.1", port))
+    s.listen(1)
+    s.settimeout(15)
+
+    def once():
+        try:
+            conn, _addr = s.accept()
+            handler(conn)
+        except OSError:
+            pass
+        s.close()
+
+    threading.Thread(target=once, daemon=True).start()
+
+
+def check_symlinked_directory(run, rep, new, old):
+    """0.8.0: -r follows no symlink at a DIRECTORY either: not one below the
+    per-host directory, and not the per-host directory itself. O_NOFOLLOW on the
+    file alone (check [13]) says nothing about the directories above it."""
+    print("\n[23] -r refuses to write through a symlinked directory")
+
+    def h(conn, req):
+        if "robots.txt" in req:
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            return
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nPAYLOAD")
+
+    def attempt(binary, tag, linked, path, again=False, mode=None):
+        """Crawl `path` with `linked` (a path in the mirror, "" for the per-host
+        directory, None for none) planted as a link to a directory outside.
+        `mode` makes the per-host directory beforehand with those permissions.
+        Returns (exit status, files that landed outside, mirrored bytes)."""
+        d = os.path.join(run.workdir, tag)
+        outside = os.path.join(run.workdir, tag + "-outside")
+        for x in (d, outside):
+            shutil.rmtree(x, ignore_errors=True)
+            os.makedirs(x)
+        p = newport()
+        root = mirror_dir(d, p)
+        if linked is not None:
+            link = os.path.join(root, linked).rstrip("/")
+            os.makedirs(os.path.dirname(link), exist_ok=True)
+            os.symlink(outside, link)
+        if mode is not None:
+            os.mkdir(root)
+            os.chmod(root, mode)
+        serve(p, h, n=8)
+        for k in range(2 if again else 1):
+            page = os.path.join(root, path.lstrip("/"))
+            if k == 1 and os.path.isfile(page):     # the second crawl finds a longer, older page
+                with open(page, "ab") as f:
+                    f.write(b" and an old tail")
+            r = subprocess.run([binary, "-r", "-l", "0", "http://127.0.0.1:%d%s" % (p, path)],
+                               cwd=d, capture_output=True, timeout=25)
+        if mode is not None:
+            os.chmod(root, 0o755)
+        landed = [f for _root, _dirs, files in os.walk(outside) for f in files]
+        return r.returncode, landed, mirrored(d, p, path.lstrip("/"))
+
+    if old:
+        _rc, landed, _m = attempt(old, "dirlink_baseline", "docs", "/docs/x.html")
+        rep.control("baseline writes through a directory link", landed == ["x.html"], (0, 8, 0), str(landed))
+        _rc, landed, _m = attempt(old, "hostlink_baseline", "", "/x.html")
+        rep.control("baseline writes through a linked per-host directory", landed == ["x.html"],
+                    (0, 8, 0), str(landed))
+    rc, landed, _m = attempt(new, "dirlink", "docs", "/docs/x.html")
+    rep.check("a linked directory in the mirror is refused, exit 9", rc == 9 and not landed,
+              "rc=%d %s" % (rc, landed))
+    rc, landed, _m = attempt(new, "dirlink2", "a/b", "/a/b/c/x.html")
+    rep.check("a link two levels down is refused, nothing is made behind it",
+              rc == 9 and not landed and os.listdir(os.path.join(run.workdir, "dirlink2-outside")) == [],
+              "rc=%d %s" % (rc, landed))
+    rc, landed, _m = attempt(new, "hostlink", "", "/x.html")
+    rep.check("a linked per-host directory is refused, exit 9", rc == 9 and not landed,
+              "rc=%d %s" % (rc, landed))
+
+    # The complement: a real tree is still built, and built into a second time.
+    rc, _l, m = attempt(new, "realtree", None, "/a//b/c/x.html", again=True)
+    rep.check("nested directories are created, and a second crawl replaces the page",
+              rc == 0 and m == b"PAYLOAD", "rc=%d %r" % (rc, m))
+    # A directory that may be entered and written but not listed holds a file too.
+    # Root may do anything to it, so as root this shows nothing.
+    rc, _l, m = attempt(new, "wx_only", None, "/x.html", mode=0o300)
+    rep.check("a mirror directory without read permission still takes the page",
+              rc == 0 and m == b"PAYLOAD", "rc=%d %r" % (rc, m))
+
+    # Every directory opened on the way is closed again: 24 pages three levels down,
+    # with 12 descriptors to spend. And the line naming a saved file names all of it.
+    d = os.path.join(run.workdir, "fdlimit")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    p = newport()
+    index = b"".join(b"<a href='/a/b/c/p%d.html'>x</a>" % i for i in range(24))
+
+    def h_many(conn, req):
+        path = req.split(" ", 2)[1]
+        if path == "/robots.txt":
+            conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            return
+        body = index if path == "/" else b"PAYLOAD"
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+
+    serve(p, h_many, n=30)
+    r = subprocess.run([new, "-r", "-l", "1", "http://127.0.0.1:%d/" % p], cwd=d, capture_output=True,
+                       timeout=60, preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (12, 12)))
+    saved = [i for i in range(24) if mirrored(d, p, "a/b/c/p%d.html" % i) == b"PAYLOAD"]
+    rep.check("24 nested pages saved with 12 descriptors", r.returncode == 0 and len(saved) == 24,
+              "rc=%d %d saved" % (r.returncode, len(saved)))
+    rep.check("the saved line names the whole path",
+              b"saved 127.0.0.1:%d/a/b/c/p23.html" % p in r.stderr, "")
+
+
+def check_peer_gone(run, rep, new, old):
+    """0.8.0 (taar 0.9.0): a server that hangs up during an upload is a failed
+    transfer. whirl died of SIGPIPE there, with no message. And a reset is not the
+    end of a body: one without a length, cut by a reset, is incomplete."""
+    print("\n[24] the server hangs up: during the request, and in the body")
+
+    def h_early(conn):
+        conn.recv(1024)
+        time.sleep(0.5)                     # let the client fill the window and block
+        conn.shutdown(socket.SHUT_WR)       # FIN first ...
+        time.sleep(0.2)
+        conn.close()                        # ... then RST, because data is unread
+
+    def upload(binary, tag):
+        d = os.path.join(run.workdir, tag)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        with open(os.path.join(d, "body"), "wb") as f:
+            f.write(b"a" * 1048576)
+        p = newport()
+        serve_raw(p, h_early, narrow=True)
+        r = subprocess.run([binary, "-d", "@body", "http://127.0.0.1:%d/" % p], cwd=d,
+                           capture_output=True, timeout=25)
+        return r.returncode, r.stderr.decode("latin1").strip()
+
+    if old:
+        rc, _err = upload(old, "early_baseline")
+        rep.control("baseline is killed by SIGPIPE", rc == -13, (0, 8, 0), "rc=%d" % rc)
+    rc, err = upload(new, "early")
+    rep.check("an upload the server cuts off -> exit 9 and a message",
+              rc == 9 and "while sending" in err, "rc=%d %s" % (rc, err[:60]))
+
+    def h_cut(reset):
+        def h(conn):
+            conn.recv(8192)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial")
+            time.sleep(0.3)                 # let it be read: a reset discards what is not
+            if reset:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            conn.close()
+        return h
+
+    p = newport()
+    serve_raw(p, h_cut(True))
+    rc, out, err, _d = run(new, ["http://127.0.0.1:%d/" % p], "cut_reset")
+    rep.check("a body without a length, cut by a reset -> exit 9, nothing written",
+              rc == 9 and out == "" and "incomplete" in err, "rc=%d %r" % (rc, out[:30]))
+    p = newport()
+    serve_raw(p, h_cut(False))
+    rc, out, _e, _d = run(new, ["http://127.0.0.1:%d/" % p], "cut_close")
+    rep.check("the same body ended by a close is complete", rc == 0 and out == "partial",
+              "rc=%d %r" % (rc, out[:30]))
+
+
+def proc_state(pid):
+    """The state letter of process `pid`: S asleep, T stopped, "" when it is gone."""
+    try:
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return ""
+
+
+def wait_until(cond, times=1, timeout=8):
+    """Wait until `cond()` holds `times` polls in a row; False after `timeout` seconds."""
+    end, held = time.monotonic() + timeout, 0
+    while time.monotonic() < end:
+        held = held + 1 if cond() else 0
+        if held == times:
+            return True
+        time.sleep(0.04)
+    return False
+
+
+def check_stop_and_continue(run, rep, new, old):
+    """0.8.0: a stop and a continue (Ctrl-Z, then fg) do not end the transfer. On
+    Linux they interrupt a socket call that has a deadline, and the kernel does not
+    restart it. whirl took that for a dead connection at each of its three calls."""
+    print("\n[25] a stopped and continued transfer goes on")
+
+    def attempt(binary, tag, args, server, ready=lambda port: True, rounds=1):
+        """Run `binary` against the port that `server(resumed)` listens on. Stop and
+        continue it `rounds` times, each time once it is asleep and `ready(port)`
+        holds, then set the event `resumed`. Returns (exit status, stdout, whether
+        every stop found it asleep or gone)."""
+        d = os.path.join(run.workdir, tag)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d)
+        with open(os.path.join(d, "body"), "wb") as f:
+            f.write(b"a" * 1048576)
+        resumed = threading.Event()
+        port = server(resumed)
+        q = subprocess.Popen([binary] + args + ["http://127.0.0.1:%d/" % port], cwd=d,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        made = True
+        for _ in range(rounds):
+            if not wait_until(lambda: proc_state(q.pid) == "Z"
+                              or (proc_state(q.pid) == "S" and ready(port)), times=4):
+                made = False
+            if proc_state(q.pid) == "Z":        # an earlier stop ended it
+                break
+            q.send_signal(signal.SIGSTOP)
+            wait_until(lambda: proc_state(q.pid) == "T")
+            q.send_signal(signal.SIGCONT)
+            wait_until(lambda: proc_state(q.pid) != "T")
+        resumed.set()
+        try:
+            out, _err = q.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            q.kill()
+            out, _err = q.communicate()
+        return q.returncode, out, made
+
+    # Waiting for the rest of the body.
+    def body_server(sent):
+        def server(resumed):
+            def h(conn):
+                conn.recv(8192)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nHELLO")
+                sent.set()
+                resumed.wait(20)
+                conn.sendall(b"WORLD")
+                conn.close()
+            p = newport()
+            serve_raw(p, h)
+            return p
+        return server
+
+    def in_body(binary, tag):
+        sent = threading.Event()
+        return attempt(binary, tag, [], body_server(sent), lambda _p: sent.is_set())
+
+    # Blocked in the send of a large body. The first interruption only makes a send
+    # that took part of it return early; the later ones find nothing taken.
+    def upload_server(got):
+        def server(resumed):
+            def h(conn):
+                resumed.wait(20)
+                conn.settimeout(8)
+                req = b""
+                while req.find(b"\r\n\r\n") < 0 or len(req.split(b"\r\n\r\n", 1)[1]) < 1048576:
+                    b = conn.recv(65536)
+                    if not b:
+                        break
+                    req += b
+                got.append(req.split(b"\r\n\r\n", 1)[1] == b"a" * 1048576)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                conn.close()
+            p = newport()
+            serve_raw(p, h, narrow=True)
+            return p
+        return server
+
+    def in_send(binary, tag):
+        got = []
+        rc, out, made = attempt(binary, tag, ["-d", "@body"], upload_server(got), rounds=3)
+        return rc, out, made, got
+
+    # Waiting for the connection: the listener's queue is full, so the kernel drops
+    # whirl's SYN until the connection that fills it is taken.
+    def in_connect(binary, tag):
+        def server(resumed):
+            p = newport()
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(("127.0.0.1", p))
+            s.listen(0)
+            s.settimeout(20)
+            filler = socket.create_connection(("127.0.0.1", p))
+
+            def h():
+                try:
+                    resumed.wait(20)
+                    s.accept()[0].close()
+                    filler.close()
+                    conn, _addr = s.accept()
+                    conn.recv(8192)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi")
+                    conn.close()
+                except OSError:
+                    pass
+                s.close()
+
+            threading.Thread(target=h, daemon=True).start()
+            return p
+
+        def connecting(port):
+            """Whether a socket of this host waits in SYN_SENT (02) for `port`."""
+            with open("/proc/net/tcp") as f:
+                rows = [line.split() for line in f.readlines()[1:]]
+            return any(r[2] == "0100007F:%04X" % port and r[3] == "02" for r in rows)
+
+        return attempt(binary, tag, [], server, connecting)
+
+    if old:
+        rc, _o, made = in_body(old, "stop_body_baseline")
+        rep.control("baseline gives up a body when it is stopped", made and rc == 9, (0, 8, 0), "rc=%d" % rc)
+        rc, _o, made, _got = in_send(old, "stop_send_baseline")
+        rep.control("baseline gives up an upload when it is stopped", made and rc == 9, (0, 8, 0), "rc=%d" % rc)
+        rc, _o, made = in_connect(old, "stop_connect_baseline")
+        rep.control("baseline gives up a connect when it is stopped", made and rc == 9, (0, 8, 0), "rc=%d" % rc)
+    rc, out, made = in_body(new, "stop_body")
+    rep.check("stopped in the middle of the body: all of it arrives",
+              made and rc == 0 and out == b"HELLOWORLD", "stopped=%d rc=%d %r" % (made, rc, out[:20]))
+    rc, out, made, got = in_send(new, "stop_send")
+    rep.check("stopped in the middle of an upload: all of it is sent, once",
+              made and rc == 0 and out == b"hi" and got == [True], "stopped=%d rc=%d %s" % (made, rc, got))
+    rc, out, made = in_connect(new, "stop_connect")
+    rep.check("stopped while it connects: it still connects",
+              made and rc == 0 and out == b"hi", "stopped=%d rc=%d %r" % (made, rc, out[:20]))
+
+
 # ---------------------------------------------------------------- entry point
 
 def check_origin_confinement(run, rep, new, old):
@@ -1094,6 +1433,9 @@ def main():
         check_redirect_methods(run, rep, binary, baseline)
         check_robots_rules(run, rep, binary, baseline)
         check_misc_072(run, rep, binary, baseline)
+        check_symlinked_directory(run, rep, binary, baseline)
+        check_peer_gone(run, rep, binary, baseline)
+        check_stop_and_continue(run, rep, binary, baseline)
     finally:
         for f in (marker, marker2):
             if os.path.exists(f):

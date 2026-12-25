@@ -2,8 +2,8 @@
 # agnos-probe.sh — run tests/agnos_probe.cyr on a real AGNOS kernel under QEMU.
 #
 # Roadmap A2: the agnos smoke (agnos/scripts/smoke/whirl-smoke.sh) drives three
-# typed commands, so three #ifdef CYRIUS_TARGET_AGNOS regions ship unexecuted.
-# This runs the probe that covers them, and settles roadmap B3.
+# typed commands and checks few of the #ifdef CYRIUS_TARGET_AGNOS regions they
+# pass through. This runs the probe that covers them.
 #
 # WHY IT DOES NOT USE THE KEYBOARD: the agnos smoke types commands into agnsh
 # through a USB-xHCI HID that drops characters — it retries, and judges only
@@ -17,7 +17,8 @@
 # agnos/scripts/smoke/whirl-smoke.sh so the two stay recognisably the same shape.
 #
 # Requires: qemu-system-x86_64, OVMF, parted, mtools, sgdisk, mkfs.ext2, python3.
-# Needs sibling checkouts: ../agnos (built kernel + rootfs), ../gnoboot (built).
+# Needs sibling checkouts: ../agnos (built kernel, 1.57.18 or later, + rootfs),
+# ../gnoboot (built).
 #
 #   usage: tests/agnos-probe.sh [--keep]
 #
@@ -76,27 +77,45 @@ echo "  /bin/agnsh <- whirl-agnos-probe ($(stat -c%s "$ROOTFS/bin/agnsh") bytes)
 mkdir -p "$ROOTFS/tmp"
 # Plant a real symlink so the probe can prove fs_is_symlink DETECTS one on
 # agnos, not merely that it returns without faulting. mkfs.ext2 -d preserves
-# symlinks, and the rootfs is ext2 — which readlink#70 requires.
+# symlinks, and the rootfs is ext2, which has them (FAT has none).
 ln -sfn /etc/ssl/cert.pem "$ROOTFS/probe-symlink"
 printf 'notalink' > "$ROOTFS/probe-regular"
 echo "  planted /probe-symlink -> /etc/ssl/cert.pem, and /probe-regular"
+# And links inside a directory the probe writes into as `-r` does, each pointing
+# out of it. No write may land in a target.
+mkdir -p "$ROOTFS/probe-tree" "$ROOTFS/probe-outside"
+printf 'original' > "$ROOTFS/probe-file-target"
+printf 'original' > "$ROOTFS/probe-ctl-target"
+ln -sfn /probe-file-target     "$ROOTFS/probe-tree/file-link"
+ln -sfn /probe-ctl-target      "$ROOTFS/probe-tree/ctl-link"
+ln -sfn /probe-dangling-target "$ROOTFS/probe-tree/dangling"
+ln -sfn /probe-outside         "$ROOTFS/probe-tree/dir-link"
+echo "  planted /probe-tree with links to files and a directory outside it"
 [ -f "$ROOTFS/etc/ssl/cert.pem" ] \
     && echo "  trust store present: $(stat -c%s "$ROOTFS/etc/ssl/cert.pem") bytes" \
     || echo "  WARNING: no /etc/ssl/cert.pem staged — the ca-load probe will report FAIL"
+
+# A FAT32 data partition for the resume checks. Its type (0700, basic data) is what
+# makes agnos mount it writable, at /mnt/fat.
+FAT_MIB=64; FAT_OFFSET=$(( 128 * 1048576 ))
+printf 'HEAD' > "$WORK/PART.TXT"
 
 PART_OFFSET=$(( 33 * 1048576 )); PART_BYTES=$(( 95 * 1048576 )); PART_BLOCKS=$(( PART_BYTES / 4096 ))
 EXT2_FEATURES="${EXT2_FEATURES:-^resize_inode,^dir_index,^metadata_csum,^64bit,^uninit_bg}"
 
 echo "=== building disk image ==="
-dd if=/dev/zero of="$IMG" bs=1M count=128 status=none
+dd if=/dev/zero of="$IMG" bs=1M count=$(( 128 + FAT_MIB + 1 )) status=none
 parted -s "$IMG" mklabel gpt \
     mkpart ESP fat32 1MiB 33MiB set 1 esp on \
-    mkpart agnos-fs ext2 33MiB 100MiB
-sgdisk -t 2:8300 "$IMG" >/dev/null
+    mkpart agnos-fs ext2 33MiB 128MiB \
+    mkpart fatdata 128MiB $(( 128 + FAT_MIB ))MiB
+sgdisk -t 2:8300 -t 3:0700 "$IMG" >/dev/null
 mformat -i "$IMG"@@1048576 -F
 mmd -i "$IMG"@@1048576 ::EFI ::EFI/BOOT ::boot
 mcopy -i "$IMG"@@1048576 "$GNOBOOT" ::EFI/BOOT/BOOTX64.EFI
 mcopy -i "$IMG"@@1048576 "$AGNOS" ::boot/agnos
+mformat -i "$IMG"@@"$FAT_OFFSET" -F -c 1 -T $(( FAT_MIB * 2048 ))
+mcopy -i "$IMG"@@"$FAT_OFFSET" "$WORK/PART.TXT" ::PART.TXT
 mkfs.ext2 -F -q -L AGNOS-PROBE -b 4096 -m 0 -O "$EXT2_FEATURES" \
     -d "$ROOTFS" -E offset=$PART_OFFSET "$IMG" $PART_BLOCKS
 
@@ -120,6 +139,29 @@ if command -v openssl >/dev/null 2>&1; then
     fi
 fi
 [ -z "$BADPID" ] && echo "  WARNING: no self-signed server — the B3 negative check is inconclusive"
+
+# --- plain servers for the reset check ----------------------------------------
+# Both send a response with no Content-Length and part of a body. :18444 then
+# resets the connection (SO_LINGER 0), :18445 closes it.
+python3 - <<'PYEOF' &
+import socket, struct, threading, time
+def serve(port, reset):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", port))
+    s.listen(4)
+    while True:
+        c, _addr = s.accept()
+        c.recv(4096)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial")
+        time.sleep(1)
+        if reset:
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        c.close()
+threading.Thread(target=serve, args=(18444, True), daemon=True).start()
+serve(18445, False)
+PYEOF
+RSTPID=$!
 
 cp "$OVMF_VARS_SRC" "$WORK/vars.fd"; chmod +w "$WORK/vars.fd"; : > "$SER"; rm -f "$MON"
 KVM_ARGS="-cpu max"; [ -e /dev/kvm ] && KVM_ARGS="-enable-kvm -cpu host"
@@ -151,6 +193,7 @@ PYEOF
 
 sleep 1; kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null
 [ -n "$BADPID" ] && { kill "$BADPID" 2>/dev/null; wait "$BADPID" 2>/dev/null; }
+kill "$RSTPID" 2>/dev/null; wait "$RSTPID" 2>/dev/null
 
 echo ""
 echo "=== probe output ==="

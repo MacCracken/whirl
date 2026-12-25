@@ -5,6 +5,127 @@ All notable changes to whirl are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-25
+
+**cyrius 6.7.24 and taar 0.10.0, and the two known symlink defects of `-r` repaired, except for a
+race that remains on AGNOS.** A crawl now refuses a symlink at every directory of the path it
+writes, not only at the file, and on AGNOS the kernel itself refuses one at the file. It is a minor
+release because some answers change on purpose: they are listed under *Changed (user-visible)*.
+"0.7.2" below is the release as published (cyrius 6.7.18, taar 0.6.2).
+
+### Security
+
+- **`-r` no longer writes through a symlinked directory.** 0.6.8 made the open of the *file* refuse a
+  link, which says nothing about the directories above it. A link planted in the mirror, or in
+  place of the `HOST[:PORT]` directory itself, sent every page below it to wherever it pointed, and
+  the crawl exited 0. On Linux each directory is now opened from the one above it with
+  `O_NOFOLLOW`, and the file from the last of them, so there is no moment between a check and a use.
+  A page that would go through a link is skipped with "unwritable path (or a symlink in the way)",
+  and the crawl exits 9.
+- **AGNOS: the open of the file refuses a link by itself**, through the kernel's `AO_NOFOLLOW`. whirl
+  used to ask `readlink` first and open afterwards, which left time to plant the link in between.
+- **The AGNOS floor is now 1.57.18.** Only from that release on does the kernel take a relative path
+  in `mkdir` and `readlink`, and the mirror's paths are relative. On 1.57.17 `-r` cannot make a
+  directory (0.7.2 could not either), and it still writes through a directory link that is already
+  there, because it cannot see it.
+- **What is left on AGNOS**: the directories are checked and then walked through, so a link planted at
+  a directory between the two is still followed. agnos has no open relative to a directory, and on
+  ext2 its directory open does not honour `AO_NOFOLLOW` (an open agnos issue; on ZFS it does). A
+  link that is already there is refused.
+- **AGNOS: HTTPS is refused while the machine has no date** (cyrius 6.7.22). When the kernel could not
+  read the clock, 0.7.2 left out the dates of a certificate, and an expired one passed. Every HTTPS
+  request now ends with "TLS failed" and exit 9 until the clock can be read.
+- **A DNS answer counts only for the name that was asked**, or for the end of its CNAME chain (taar
+  0.8.1). 0.7.2 took the first address in the reply, whatever name it stood under, and connected
+  to it.
+
+### Changed (user-visible)
+
+- **A `HOST[:PORT]` directory, or one below it, that you made a symlink on purpose is refused as
+  well.** whirl cannot tell it from a planted one. Run the crawl from the directory you want the
+  mirror in, or bind-mount it.
+- **A plain-HTTP upload that the server cuts off exits 9 with "connection failed while sending"**
+  (taar 0.9.0). Writing to a connection the server had closed ended whirl with SIGPIPE: no message,
+  and status 141 in a shell.
+- **AGNOS: an upload to a server that has stopped reading fails with that message** once nothing has
+  moved for whirl's 10 s (taar 0.7.0). 0.7.2 was still waiting after three minutes, when the test
+  was stopped.
+- **AGNOS: a body without a length that is cut by a connection reset is reported as incomplete**, as on
+  Linux. taar's AGNOS backend answered a reset like a clean close, so 0.7.2 took the part that had
+  arrived for the whole body (taar 0.10.0). This too needs agnos 1.57.18.
+- **AGNOS: `-C` writes at the end of the file.** It read the whole file, truncated it, and wrote it back
+  with the new bytes added. So it refused a file over 1 MiB, and a write that failed could lose what
+  was already there.
+- **AGNOS: `-C` resumes on FAT and exFAT**, where it always fetched the whole file again, because the
+  kernel's `stat` fails there. The size now comes from a seek. That needs agnos 1.58.1; on an older
+  kernel `-C` still starts over on those two, where the kernel takes no file over 4096 bytes anyway
+  ("write failed", exit 9).
+- **A name lookup asks more than one server** (taar 0.8.0). When a nameserver in `resolv.conf` fails or
+  stays silent, the next is asked, up to three; 0.7.2 gave up after the first. `options timeout:`
+  and `attempts:` are honoured, and the default is two attempts of 5 s. So with one silent server and
+  no options, whirl gives up after 10 s and no longer after 5; with `timeout:1 attempts:1` it takes
+  1 s. On AGNOS the resolver from the DHCP lease comes before the file, and is then the only one asked.
+- **Linux: with no nameserver configured at all, 127.0.0.1 is asked and no longer 8.8.8.8** (taar 0.8.2).
+  A system without a resolver gets "could not resolve host" instead of an answer from a public one.
+  AGNOS, which runs no resolver of its own, still falls back to 8.8.8.8.
+- **An IPv4 address with a leading zero, such as `010.0.0.1`, is no longer taken as an address** (taar
+  0.8.2). Some programs read `010` as octal 8, and whirl read it as 10. In a URL it is now looked up as
+  a host name. The resolver decides what comes of that: systemd-resolved answers with the decimal
+  reading, and one that knows no such name gives "could not resolve host". On a `nameserver` line of
+  `resolv.conf` it makes that server unusable: the next one is asked, and if there is none, every
+  lookup fails.
+- **An HTTPS fetch takes less time**, and how much depends on the server's certificate. For a small page
+  from a server on the same x86_64 machine over TLS 1.3 (the fastest of 20 runs each, taken in turn): 40 ms
+  in place of 961 ms with an ECDSA P-256 certificate, 17 ms in place of 33 ms with an RSA-2048 one. The gain
+  comes with the new toolchain, not from whirl's own code.
+
+### Fixed
+
+- **A resolver that returns the name in other letter case works** (taar 0.8.2). Every lookup through one
+  failed.
+- **Stopping and continuing whirl (Ctrl-Z, then `fg`) no longer ends the transfer.** On Linux a stop
+  interrupts the network call in progress, and whirl took that for a failure wherever it came: in a
+  connect, an upload, a download or a name lookup. The call is now made again. whirl does that for
+  plain HTTP, the stdlib for HTTPS (cyrius 6.7.19) and taar for the lookup (0.8.0).
+- **A server certificate signed with RSA-PSS is accepted** when its chain is valid (cyrius 6.7.19). It
+  was refused with "TLS failed".
+
+### Changed (toolchain and dependencies)
+
+- **cyrius 6.7.18 → 6.7.24.** The images are less than half the size: x86_64 1,056,272 → 474,624
+  bytes, AGNOS 1,037,200 → 461,240. Almost all of it is the compiler, which now removes dead code
+  and the text only that code used; the roughly 300 KB of Unicode tables that state.md
+  recorded are gone with it. The aarch64 image is 2,596,160 → 1,388,000 bytes. The compiler does not
+  compact aarch64 images yet; of that saving, about 390 KB comes from the next entry.
+- **`bayan`, `vec` and `str` are no longer declared in `[deps]`.** whirl calls none of them. `bayan` was
+  there because `sigil` included it, which it stopped doing in 3.14.0.
+- **taar 0.6.2 → 0.10.0**, and `taar_tcp_close` in place of the deprecated `taar_sock_close`. What it
+  changes for whirl's users is listed above.
+- whirl's own `O_NOFOLLOW` constants are gone. The stdlib has carried the right value for each
+  architecture since cyrius 6.6.4.
+- **CI and release download the toolchain installer before running it.** Piped into `sh`, a failed
+  download ran an empty script, and the job only stopped later at `cyrius: not found`.
+
+### Tests
+
+- `tests/behavior.py`: 49 → 62 checks, 68 with `--baseline`. The three new sections cover the
+  symlinked directories, a server that hangs up, and a transfer that is stopped and continued. Against
+  the 0.7.2 binary they reproduce the two directory defects, the SIGPIPE, and a connect, an upload and
+  a download given up after a stop. All 62 pass on x86_64, and on aarch64 under
+  `qemu-aarch64`. Planting x86_64's `O_NOFOLLOW` value in the aarch64 build fails five of them.
+- `tests/agnos_probe.cyr`: 14 → 30 checks on a real kernel (agnos 1.58.2 in QEMU). New: the mirror's
+  writes against planted links (to a file, to nothing, to a directory), with a control that an
+  ordinary write does follow one; a body cut by a reset beside one that ends normally; an append to a
+  file over 1 MiB, in place of the two checks that such an append is refused; and an append on a FAT
+  partition. All pass on 1.57.18 and 1.58.0 too, where the FAT part is one check, that `-C` starts
+  over: 28. On 1.57.17 five fail.
+- The AGNOS binary was also run by hand in QEMU: `-C` on ext2, ZFS, FAT32 and exFAT, `-r` through a
+  planted directory link and into a new directory, and HTTPS with the clock readable and not, against a
+  valid and an expired certificate.
+- The suite has no HTTPS server. On Linux the stop during an HTTPS download and the RSA-PSS certificate
+  were run by hand, on 0.7.2 and on this release.
+- Unit suite unchanged: 139 assertions, on x86_64 and on aarch64 under `qemu-aarch64`.
+
 ## [0.7.2] - 2026-11-09
 
 **A P(-1) audit of everything whirl ships: 23 findings (1 high, 10 medium, 8 low, 4 info),

@@ -14,40 +14,20 @@ var ROBOTS_BODY_MAX = 524288;   # RFC 9309 §2.5: parse at least 500 KiB
 var ROBOTS_MAX_HOPS = 5;        # RFC 9309 §2.3.1.2: follow at least five redirects
 var ROBOTS_DISALLOW_ALL = 0 - 1;
 
-# mkdir; EEXIST ignored by the caller. The two targets' sys_mkdir signatures
-# differ (Linux (path, mode) vs agnos (path, pathlen)), so branch on the target.
-fn _mkdir(path): i64 {
-    #ifndef CYRIUS_TARGET_AGNOS
-    return sys_mkdir(path, 493);   # 0755
-    #endif
-    #ifdef CYRIUS_TARGET_AGNOS
-    return sys_mkdir(path, strlen(path));
-    #endif
-}
-
 # The file the last successful _mirror_save wrote ("host/docs/g.html").
 var _mirror_last = 0;
 
 # Save buf[0..len) under `dir`, mirroring URL `path`: "/docs/g.html" ->
 # dir/docs/g.html, creating dir and dir/docs. Returns 0, or < 0 when the path is
-# unsafe (tree_relpath) or the write failed.
+# unsafe (tree_relpath), a symlink is in the way, or the write failed.
 fn _mirror_save(dir, path, buf, len): i64 {
     var rp = tree_relpath(path);
     if (rp == 0) { return 0 - 1; }
     var full = util_concat2(util_concat2(dir, "/"), rp);
-    var w = strlen(full);
-    var j = 0;
-    while (j < w) {
-        if (load8(full + j) == 47) {
-            store8(full + j, 0);
-            _mkdir(full);
-            store8(full + j, 47);
-        }
-        j = j + 1;
-    }
-    # The symlink refusal is inside the write (O_NOFOLLOW on Linux), not a
-    # separate pre-check: that ordering was the TOCTOU window.
-    var wr = fs_write_no_follow(full, buf, len);
+    # Creates the directories and refuses a symlink at any component, `dir` included.
+    # Through 0.7.2 the directories were made and walked by path, so a link to a
+    # directory (`dir` itself, or one below it) was followed out of the mirror.
+    var wr = fs_write_tree(full, buf, len);
     if (wr < 0) { return wr; }
     _mirror_last = full;
     return 0;

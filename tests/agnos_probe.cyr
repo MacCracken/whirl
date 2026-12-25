@@ -1,8 +1,8 @@
 # whirl — AGNOS path probe.
 #
 # Roadmap A2. The QEMU smoke (`agnos/scripts/smoke/whirl-smoke.sh`) drives three
-# commands — `--help`, an HTTP fetch, an HTTPS fetch — so three `#ifdef
-# CYRIUS_TARGET_AGNOS` regions ship without ever being executed:
+# commands — `--help`, an HTTP fetch, an HTTPS fetch — so these `#ifdef
+# CYRIUS_TARGET_AGNOS` regions would ship without ever being executed:
 #
 #   1. the agnos trust store: `_agnos_ca_install` (tls_native_set_ca_system since
 #      0.7.1, replacing `_agnos_ca_hook`) loads a bundle, every ctx shares one
@@ -10,10 +10,17 @@
 #      chain and refuses a self-signed one, and the per-connect heap cost stays
 #      bounded. The HTTPS fetch in the smoke *reaches* this path, but checks none
 #      of it.
-#   2. `output_append`'s agnos read-modify-write and its >1 MiB refusal (0.6.7) —
-#      the guard that stops a `-C` resume from destroying the file it resumes.
+#   2. `output_file_size` and `output_append`'s agnos branch: a `-C` resume extends
+#      the file and keeps every byte already in it, on ext2 (also a file over 1 MiB)
+#      and on FAT. Through 0.7.2 the branch read the file and wrote it back, refused
+#      one over 1 MiB (0.6.7), and found no size on FAT, so `-C` started over there.
 #   3. `fs_is_symlink`'s agnos branch: readlink#70 detection since 0.6.12, checked
 #      against a link and a regular file the harness plants.
+#   4. `fs_write_tree`'s agnos branch (0.8.0): the kernel refuses a link at the
+#      file, whirl refuses one at a directory, and nothing is written through either.
+#   5. taar's agnos socket: a reset is not the end of a body (0.8.0).
+#
+# It needs agnos 1.57.18, whirl's floor. On 1.57.17 five checks fail: four of 4, and 5.
 #
 # It settled roadmap B3/B4. At 0.7.1 its cost check showed the old hook had become
 # the expensive path (~272,720 B per connect vs ~656 B), and the hook was retired.
@@ -123,7 +130,7 @@ fn _probe_connect(host, port): i64 {
     var fd = taar_tcp_open();
     if (fd < 0) { return 0 - 1; }
     taar_tcp_set_timeout_ms(fd, 10000);
-    if (taar_tcp_connect(fd, ip, port) < 0) { taar_sock_close(fd); return 0 - 1; }
+    if (taar_tcp_connect(fd, ip, port) < 0) { taar_tcp_close(fd); return 0 - 1; }
     return fd;
 }
 
@@ -140,7 +147,7 @@ fn _probe_handshake(host, port): i64 {
     var ctx = _agnos_tls_native_connect(fd, host);
     var ok = 0;
     if (ctx != 0) { ok = 1; tls_close(ctx); }
-    taar_sock_close(fd);
+    taar_tcp_close(fd);
     return ok;
     #endif
 }
@@ -224,7 +231,14 @@ fn probe_ca_cost(): i64 {
     #endif
 }
 
-# --- 4. -C resume: append path and the >1 MiB refusal -------------------------
+# --- 4. -C resume: append path, small, over 1 MiB, and on FAT ------------------
+
+# 1 when the file at `path` holds exactly the 8 bytes HEADTAIL.
+fn _is_headtail(path): i64 {
+    var rb = xalloc(64);
+    if (file_read_all(path, rb, 64) != 8) { return 0; }
+    return memeq(rb, "HEADTAIL", 8);
+}
 
 # output_append extends a small file and keeps its original bytes.
 fn probe_resume(): i64 {
@@ -244,56 +258,59 @@ fn probe_resume(): i64 {
     p_check("resume-append-grew", output_file_size(path) == 8);
 
     # Read it back: the append must PRESERVE the original bytes, not just extend
-    # the length. The agnos path rebuilds the whole file, so a bug here silently
-    # rewrites what was already downloaded.
-    var rb = xalloc(64);
-    var n = file_read_all(path, rb, 64);
-    var intact = 0;
-    if (n == 8) {
-        if ((load8(rb) == 72) && (load8(rb + 1) == 69) && (load8(rb + 2) == 65) && (load8(rb + 3) == 68)) {
-            if ((load8(rb + 4) == 84) && (load8(rb + 5) == 65) && (load8(rb + 6) == 73) && (load8(rb + 7) == 76)) {
-                intact = 1;
-            }
-        }
-    }
-    p_check("resume-append-content (HEAD preserved, TAIL added)", intact);
+    # the length. A seek that did not happen would write TAIL over HEAD.
+    p_check("resume-append-content (HEAD preserved, TAIL added)", _is_headtail(path));
     return 0;
 }
 
-# The guard: a file larger than the 1 MiB read cap must be REFUSED, and must
-# survive the refusal intact. Before 0.6.7 it was read to the cap and written
-# back at cap+len, discarding everything past it.
-fn probe_resume_guard(): i64 {
-    var cap = 1048576;
-    var big = cap + 4096;
-    var buf = xalloc(big);
+# A file over 1 MiB is extended too, and keeps what it held. Through 0.6.6 the
+# agnos branch read the first 1 MiB and wrote back only that much; from 0.6.7 to
+# 0.7.2 it refused a file that size.
+fn probe_resume_large(): i64 {
+    var big = 1048576 + 4096;
+    var buf = xalloc(big + 64);
     var i = 0;
-    while (i < big) { store8(buf + i, 65); i = i + 1; }   # 'A'
+    while (i < big) { store8(buf + i, 65 + (i % 23)); i = i + 1; }
     var path = "/whirl-probe-big";
-    if (file_write_all(path, buf, big) < 0) {
-        p_info("resume-guard SKIPPED (could not stage a >1 MiB file on this fs)");
-        return 0;
-    }
-    var before = output_file_size(path);
-    if (before != big) {
-        p_info("resume-guard SKIPPED (fs did not store the full >1 MiB file)");
+    if ((file_write_all(path, buf, big) < 0) || (output_file_size(path) != big)) {
+        p_fail("resume-large-setup (could not stage a >1 MiB file)");
         return 0;
     }
     var tail = "TAIL";
-    var ar = output_append(tail, 4, path);
-    #ifdef CYRIUS_TARGET_AGNOS
-    # agnos read-modify-writes (no O_APPEND in the frozen FS surface), so a file
-    # larger than the read cap MUST be refused rather than rebuilt short.
-    p_check("resume-guard-refuses", ar < 0);
-    p_check("resume-guard-preserves-file", output_file_size(path) == before);
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    # Linux has real O_APPEND and no cap — the large file is appended to
-    # normally. Asserting the agnos refusal here would be asserting a bug.
-    p_check("resume-large-append-ok (host: O_APPEND, no cap)", ar == 0);
-    p_check("resume-large-append-grew", output_file_size(path) == (before + 4));
-    #endif
+    p_check("resume-large-append-rc", output_append(tail, 4, path) == 0);
+    p_check("resume-large-append-grew", output_file_size(path) == (big + 4));
+    var rb = xalloc(big + 64);
+    var n = file_read_all(path, rb, big + 64);
+    p_check("resume-large-append-content (every old byte kept, TAIL added)",
+      (n == big + 4) && (memeq(rb, buf, big) == 1) && (memeq(rb + big, tail, 4) == 1));
     return 0;
+}
+
+# The harness's third partition is FAT32, mounted at /mnt/fat, and /mnt/fat/PART.TXT
+# holds HEAD. agnos seeks in a FAT file since 1.58.1, and there it is extended like one
+# on ext2. An older kernel refuses the seek and empties a FAT file that is opened for
+# writing, so the size must read as 0: -C then fetches the whole file again.
+fn probe_resume_fat(): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    p_info("resume-fat SKIPPED (agnos-only; this is a host build)");
+    return 0;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    var path = "/mnt/fat/PART.TXT";
+    var fd = file_open(path, O_RDONLY, 0);
+    if (fd < 0) { p_fail("resume-fat-setup (no /mnt/fat/PART.TXT)"); return 0; }
+    var end = xlseek(fd, 0, SEEK_END);
+    sys_close(fd);
+    if (end < 0) {
+        p_info("resume-fat: this kernel cannot seek in a FAT file (before agnos 1.58.1)");
+        p_check("resume-fat-size (0, so -C starts over)", output_file_size(path) == 0);
+        return 0;
+    }
+    p_check("resume-fat-size", output_file_size(path) == 4);
+    p_check("resume-fat-append-rc", output_append("TAIL", 4, path) == 0);
+    p_check("resume-fat-append-content (HEAD preserved, TAIL added)", _is_headtail(path));
+    return 0;
+    #endif
 }
 
 # --- 5. symlink predicate on agnos --------------------------------------------
@@ -336,6 +353,84 @@ fn probe_symlink(): i64 {
     return 0;
 }
 
+# --- 6. the mirror's writes refuse a link -------------------------------------
+#
+# The harness plants, in /probe-tree: `file-link` and `ctl-link` to two regular
+# files outside it, `dangling` to a name that does not exist, and `dir-link` to the
+# directory /probe-outside. PID 1 starts the probe in /, so relative paths reach
+# them.
+
+# agnos only: fs_write_tree writes a plain file, and no link is written through.
+fn probe_tree(): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    p_info("tree SKIPPED (needs the harness's planted links; tests/behavior.py covers the host)");
+    return 0;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    p_check("tree-write (directories made, file written)",
+      (fs_write_tree("probe-tree/a/b/c.txt", "PAYLOAD", 7) == 0)
+      && (output_file_size("/probe-tree/a/b/c.txt") == 7));
+    p_check("tree-rewrite (existing directories and file reused, file truncated)",
+      (fs_write_tree("probe-tree/a//b/c.txt", "NEW", 3) == 0)
+      && (output_file_size("/probe-tree/a/b/c.txt") == 3));
+
+    # The control: an ordinary write does go through a planted link, so the refusals
+    # below are not a filesystem that cannot follow one.
+    p_check("tree-control (a plain write follows ctl-link)",
+      (file_write_all("/probe-tree/ctl-link", "FOLLOWED!", 9) >= 0)
+      && (output_file_size("/probe-ctl-target") == 9));
+
+    p_check("tree-file-link-refused (the open itself refuses it)",
+      fs_write_tree("probe-tree/file-link", "PAYLOAD", 7) < 0);
+    p_check("tree-file-link-target-untouched", output_file_size("/probe-file-target") == 8);
+    p_check("tree-dangling-refused", fs_write_tree("probe-tree/dangling", "PAYLOAD", 7) < 0);
+    p_check("tree-dangling-target-not-made", file_exists("/probe-dangling-target") == 0);
+    p_check("tree-dir-link-refused", fs_write_tree("probe-tree/dir-link/x.txt", "PAYLOAD", 7) < 0);
+    p_check("tree-dir-link-below-refused",
+      fs_write_tree("probe-tree/dir-link/sub/x.txt", "PAYLOAD", 7) < 0);
+    p_check("tree-outside-empty",
+      (file_exists("/probe-outside/x.txt") == 0) && (file_exists("/probe-outside/sub") == 0));
+    return 0;
+    #endif
+}
+
+# --- 7. a reset is not the end of a body --------------------------------------
+#
+# The harness answers on 10.0.2.2:18444 with a response that has no length, and
+# resets the connection after its first bytes; on :18445 it closes normally.
+
+# One plain fetch of the harness's server on `port`: its byte count, or < 0.
+fn _probe_fetch(port, rbuf, cap): i64 {
+    var req = "GET / HTTP/1.1\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n";
+    return transport_fetch("10.0.2.2", port, req, strlen(req), rbuf, cap);
+}
+
+# agnos only: the cut body is marked incomplete, the closed one is not.
+fn probe_reset(): i64 {
+    #ifndef CYRIUS_TARGET_AGNOS
+    p_info("reset SKIPPED (agnos-only; tests/behavior.py covers the host)");
+    return 0;
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    var rb = xalloc(4096);
+    var n = _probe_fetch(18444, rb, 4096);
+    p_out("PROBE: INFO reset-bytes ");
+    p_int(n);
+    p_out(" incomplete ");
+    p_int(transport_incomplete());
+    p_out("\n");
+    p_check("reset-is-incomplete (a body cut by a reset)", (n > 0) && (transport_incomplete() == 1));
+    n = _probe_fetch(18445, rb, 4096);
+    p_out("PROBE: INFO close-bytes ");
+    p_int(n);
+    p_out(" incomplete ");
+    p_int(transport_incomplete());
+    p_out("\n");
+    p_check("close-is-complete (the same body, closed)", (n > 0) && (transport_incomplete() == 0));
+    return 0;
+    #endif
+}
+
 # Run every probe and exit with the number of FAIL lines (0 = clean).
 fn main() {
     alloc_init();
@@ -347,8 +442,11 @@ fn main() {
     probe_verify();
     probe_ca_cost();
     probe_resume();
-    probe_resume_guard();
+    probe_resume_large();
+    probe_resume_fat();
     probe_symlink();
+    probe_tree();
+    probe_reset();
 
     p_out("PROBE: FAILURES ");
     p_int(_fails);

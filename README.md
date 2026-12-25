@@ -24,8 +24,9 @@ Full flag surface: `-X` `-d` `--data-binary` `-H` `-A`/`--user-agent` `-o` `-O`
 
 Defaults: the body goes to stdout unless `-o` / `-O` names a file, and redirects
 are followed only with `-L` (up to 10). `-r` mirrors same-origin pages under
-`./HOST[:PORT]/` and never writes a path with a hidden (dot-leading) segment;
-it honours robots.txt per RFC 9309.
+`./HOST[:PORT]/`, never writes a path with a hidden (dot-leading) segment, and
+refuses a symlink anywhere in the path it writes; it honours robots.txt per RFC
+9309.
 
 Exit status: `0` success, `2` usage or bad input, `9` transfer, response or
 write failure (including too many redirects, and any failure during `-r`),
@@ -33,7 +34,7 @@ write failure (including too many redirects, and any failure during `-r`),
 
 ## Sovereignty posture
 
-Per-backend rule (same as `yo` / `dig`): the Linux backend uses POSIX `socket()` pragmatically (by raw syscall, via `taar` — no libc); the **AGNOS backend uses sovereign kernel syscalls only** — TCP client `sock_connect`#47 / `sock_send`#48 / `sock_recv`#49 / `sock_close`#50, `getrandom`#45, UDP-53 `#51-54` (DNS), `net_config`#61 (the kernel-leased resolver), and `tls_native` (transport-agnostic) wired over the socket calls for HTTPS. No POSIX on the AGNOS backend. See [`docs/development/roadmap.md`](docs/development/roadmap.md) § *Reference: AGNOS call surface*.
+Per-backend rule (same as `yo` / `dig`): the Linux backend uses POSIX `socket()` pragmatically (by raw syscall, via `taar` — no libc); the **AGNOS backend uses sovereign kernel syscalls only** — TCP client `sock_connect`#47 / `sock_send`#48 or `sock_send_dl`#109 / `sock_recv`#49 / `sock_close`#50, `getrandom`#45, UDP-53 `#51-54` (DNS), `net_config`#61 (the kernel-leased resolver), and `tls_native` (transport-agnostic) wired over the socket calls for HTTPS. No POSIX on the AGNOS backend. See [`docs/development/roadmap.md`](docs/development/roadmap.md) § *Reference: AGNOS call surface*.
 
 ## Family
 

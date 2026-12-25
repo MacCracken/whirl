@@ -150,7 +150,7 @@ fn _resume_append(rbuf, total, outfile, resume_off): i64 {
     var n = http_decode_body(rbuf, total, util_scratch(), WHIRL_RBUF_SZ, bodyp);
     if (n < 0) { _eputs("whirl: malformed 206 response\n"); return 9; }
     if (output_append(load64(bodyp), n, outfile) < 0) {
-        _eputs("whirl: resume append failed (write error, or a file too large to resume on this target)\n");
+        _eputs("whirl: resume append failed (write error)\n");
         return 9;
     }
     _eputs("whirl: resumed at "); _eput_int(resume_off); _eputs(" bytes\n");

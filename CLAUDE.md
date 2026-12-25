@@ -19,15 +19,15 @@
 
 ## Goal
 
-Own the **HTTP/HTTPS transfer surface** in the AGNOS network-tools family: fetch a URL (GET → stdout or file), follow redirects, POST (`-d`), arbitrary methods (`-X`), recursive fetch (`-r`, the wget side) — one tool, combined curl+wget feature set, smart defaults. Cyrius-native, **no POSIX `socket()` on the AGNOS backend** — consumes the kernel's sovereign `sock_*` (#47-50) + `getrandom` (#45) + UDP-53 (#51-54) primitives and `tls_native` for HTTPS, per the kernel-grows-for-native-workloads rule.
+Own the **HTTP/HTTPS transfer surface** in the AGNOS network-tools family: fetch a URL (GET → stdout or file), follow redirects, POST (`-d`), arbitrary methods (`-X`), recursive fetch (`-r`, the wget side) — one tool, combined curl+wget feature set, smart defaults. Cyrius-native, **no POSIX `socket()` on the AGNOS backend** — consumes the kernel's sovereign `sock_*` (#47-50, #109) + `getrandom` (#45) + UDP-53 (#51-54) primitives and `tls_native` for HTTPS, per the kernel-grows-for-native-workloads rule.
 
-**Strategic position — third `taar` consumer.** After `yo` (ICMP) and `dig` (DNS), whirl is the consumer that adds `taar`'s `tcp` / `tls` / `http` modules. whirl pins taar **0.6.2** (ipv4 + socket + dns); whirl drove its socket/dns growth, and its `tls` / `http` modules remain unwritten.
+**Strategic position — third `taar` consumer.** After `yo` (ICMP) and `dig` (DNS), whirl is the consumer that adds `taar`'s `tcp` / `tls` / `http` modules. whirl runs on taar's ipv4, socket and dns modules (tag in `cyrius.cyml`) and drove the growth of the last two; the `tls` / `http` modules remain unwritten.
 
 ## Conventions
 
-- **Per-backend sovereignty**: unlike yo / dig there is **no `src/platform.cyr` split** — the dispatch is inline `#ifdef CYRIUS_TARGET_AGNOS` in `src/transport.cyr`, `src/output.cyr` and `src/mirror.cyr`. Sovereign syscalls on AGNOS, POSIX-via-taar on Linux.
+- **Per-backend sovereignty**: unlike yo / dig there is **no `src/platform.cyr` split** — the dispatch is inline `#ifdef CYRIUS_TARGET_AGNOS` in `src/transport.cyr` and `src/output.cyr`. Sovereign syscalls on AGNOS, POSIX-via-taar on Linux.
 - **No POSIX `socket()` on the AGNOS backend** — the v1.0 gate enforces this.
-- **`tls_native` is transport-agnostic**: wire `tls_native_set_transport(read, write, now)` over `sock_send`#48 / `sock_recv`#49 / `uptime_ms`#40 on agnos; over POSIX read/write on Linux.
+- **`tls_native` is transport-agnostic**: on agnos wire `tls_native_set_transport(read, write, now)` over taar's `taar_tcp_recv` / `taar_tcp_send`, with `now` = 0. That keeps its default clock, `time_unix`#46: the date is what certificate validity is checked against, and `uptime_ms`#40 is only the time since boot. On Linux its default transport reads and writes the socket.
 - **CI/Release toolchain install MUST use the upstream `install.sh`** (reads the `cyrius.cyml [package].cyrius` pin) — never a hand-rolled curl+cp, which fails the `cyrius deps` pin-check (it lays files in a flat `~/.cyrius/lib` instead of `~/.cyrius/versions/<v>/`). patra is the reference.
 - **Entry/exit idiom**: `var r = main(); syscall(SYS_EXIT, r);` at top level (same as dig).
 
